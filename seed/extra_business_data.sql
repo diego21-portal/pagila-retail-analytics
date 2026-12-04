@@ -1,12 +1,10 @@
-BEGIN;
-
 -- =========================================================
--- 1) GASTOS OPERATIVOS PARA 2 SUCURSALES - ULTIMOS 6 MESES
+-- 1) GASTOS OPERATIVOS PARA 2 SUCURSALES, ENERO A AGOSTO DE 2022
 -- =========================================================
 WITH month_series AS (
     SELECT generate_series(
-        date_trunc('month', CURRENT_DATE) - interval '5 months',
-        date_trunc('month', CURRENT_DATE),
+        timestamp '2022-01-01',
+        timestamp '2022-08-01',
         interval '1 month'
     )::date AS month_ref
 ),
@@ -33,43 +31,35 @@ candidate_rows AS (
             )::numeric,
             2
         ) AS amount,
-        format(
-            'Seeded %s expense for store %s - %s',
-            e.category,
-            s.store_id,
-            to_char(m.month_ref, 'YYYY-MM')
-        ) AS description
+        format('Gasto de demo de %s', e.category) AS description,
+        format('pagila-demo-expense:%s:%s:%s', s.store_id, to_char(m.month_ref, 'YYYY-MM'), e.category)
+            AS seed_key
     FROM (VALUES (1), (2)) AS s(store_id)
     CROSS JOIN month_series m
     CROSS JOIN expense_templates e
 )
-INSERT INTO store_expense (
+INSERT INTO public.store_expense (
     store_id,
     expense_date,
     category,
     amount,
-    description
+    description,
+    seed_key
 )
 SELECT
     c.store_id,
     c.expense_date,
     c.category,
     c.amount,
-    c.description
+    c.description,
+    c.seed_key
 FROM candidate_rows c
-WHERE NOT EXISTS (
-    SELECT 1
-    FROM store_expense se
-    WHERE se.store_id = c.store_id
-      AND se.expense_date = c.expense_date
-      AND se.category = c.category
-      AND se.description = c.description
-);
+ON CONFLICT (seed_key) DO NOTHING;
 
 -- =========================================================
 -- 2) COSTOS DE ADQUISICION / LICENCIA PARA LAS PRIMERAS 60 FILMS
 -- =========================================================
-INSERT INTO film_acquisition_cost (
+INSERT INTO public.film_acquisition_cost (
     film_id,
     acquisition_date,
     cost_amount,
@@ -78,7 +68,7 @@ INSERT INTO film_acquisition_cost (
 )
 SELECT
     f.film_id,
-    (DATE '2025-01-15' + ((f.film_id % 6) * interval '10 days'))::date AS acquisition_date,
+    DATE '2022-01-15' + (f.film_id % 6) * 10 AS acquisition_date,
     ROUND((25 + (f.film_id % 20) * 3.5)::numeric, 2) AS cost_amount,
     'USD' AS currency_code,
     CASE
@@ -86,7 +76,7 @@ SELECT
         WHEN f.film_id % 3 = 1 THEN 'Universal Seed Licensing'
         ELSE 'Independent Seed Studio'
     END AS vendor_name
-FROM film f
+FROM public.film f
 WHERE f.film_id <= 60
 ON CONFLICT ON CONSTRAINT uq_film_acquisition_cost_business_key
 DO NOTHING;
@@ -94,7 +84,7 @@ DO NOTHING;
 -- =========================================================
 -- 3) STAFF_SCOPE BASICO PARA DEMO
 -- =========================================================
-INSERT INTO staff_scope (
+INSERT INTO public.staff_scope (
     staff_id,
     store_id,
     scope_type,
@@ -105,10 +95,7 @@ SELECT
     s.staff_id,
     s.store_id,
     'store',
-    DATE '2025-01-01',
+    DATE '2022-01-01',
     NULL
-FROM staff s
-ON CONFLICT ON CONSTRAINT uq_staff_scope_assignment
-DO NOTHING;
-
-COMMIT;
+FROM public.staff s
+ON CONFLICT DO NOTHING;

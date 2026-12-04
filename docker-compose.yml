@@ -1,38 +1,44 @@
+name: pagila-retail-portfolio
+
 services:
   db:
-    image: postgres:18
-    container_name: pagila-retail-analytics-db
-    restart: unless-stopped
-    shm_size: 256mb
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    shm_size: 128mb
     environment:
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB}
-      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
-      TZ: ${TZ}
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copiá .env.example a .env y configurá POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-pagila_retail_analytics}
+      POSTGRES_INITDB_ARGS: --encoding=UTF8
+      TZ: America/Argentina/Mendoza
     ports:
-      - "${POSTGRES_PORT}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-55432}:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
-      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
-      - ./sql:/project/sql:ro
-      - ./seed:/project/seed:ro
-      - ./benchmarks:/project/benchmarks:ro
+      - postgres_data:/var/lib/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
-      interval: 10s
+      test:
+        - CMD-SHELL
+        - >-
+          PGCONNECT_TIMEOUT=3 PGPASSWORD="$${POSTGRES_PASSWORD}"
+          psql -w -XqAt -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+          -v ON_ERROR_STOP=1 -c 'SELECT version FROM public.portfolio_install WHERE version = 2'
+          | grep -qx 2
+      interval: 2s
       timeout: 5s
-      retries: 12
+      retries: 15
+      start_period: 15s
 
   adminer:
-    image: adminer
-    container_name: pagila-retail-analytics-adminer
-    restart: unless-stopped
+    image: adminer:6.3.1-standalone@sha256:7fee0b5a0992f5641b47d4dc788468dbf044fd0487a57500b349f135dbd65886
+    profiles: [adminer]
     depends_on:
       db:
         condition: service_healthy
+    environment:
+      ADMINER_DEFAULT_SERVER: db
     ports:
-      - "8080:8080"
+      - "127.0.0.1:${ADMINER_PORT:-8080}:8080"
 
 volumes:
   postgres_data:

@@ -1,158 +1,51 @@
-BEGIN;
-
--- =========================================================
--- 1) FUNCIÓN GENÉRICA DE AUDITORÍA
--- =========================================================
-CREATE OR REPLACE FUNCTION fn_audit_generic()
+-- El argumento del trigger identifica la columna primaria de su tabla.
+CREATE FUNCTION public.fn_audit_generic()
 RETURNS trigger
-LANGUAGE plpgsql
-AS $$
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $function$
 DECLARE
-    v_record_pk text;
+    previous_row jsonb;
+    next_row jsonb;
 BEGIN
-    -- Intento simple de guardar el PK lógico como texto
-    IF TG_OP = 'INSERT' THEN
-        v_record_pk := COALESCE(
-            NEW.expense_id::text,
-            NEW.acquisition_cost_id::text,
-            NEW.staff_scope_id::text
-        );
-
-        INSERT INTO audit_log (
-            table_name,
-            operation_type,
-            record_pk,
-            changed_by,
-            changed_at,
-            old_data,
-            new_data
-        )
-        VALUES (
-            TG_TABLE_NAME,
-            TG_OP,
-            v_record_pk,
-            current_user,
-            CURRENT_TIMESTAMP,
-            NULL,
-            row_to_json(NEW)::text
-        );
-
-        RETURN NEW;
-
-    ELSIF TG_OP = 'UPDATE' THEN
-        v_record_pk := COALESCE(
-            NEW.expense_id::text,
-            NEW.acquisition_cost_id::text,
-            NEW.staff_scope_id::text
-        );
-
-        INSERT INTO audit_log (
-            table_name,
-            operation_type,
-            record_pk,
-            changed_by,
-            changed_at,
-            old_data,
-            new_data
-        )
-        VALUES (
-            TG_TABLE_NAME,
-            TG_OP,
-            v_record_pk,
-            current_user,
-            CURRENT_TIMESTAMP,
-            row_to_json(OLD)::text,
-            row_to_json(NEW)::text
-        );
-
-        RETURN NEW;
-
-    ELSIF TG_OP = 'DELETE' THEN
-        v_record_pk := COALESCE(
-            OLD.expense_id::text,
-            OLD.acquisition_cost_id::text,
-            OLD.staff_scope_id::text
-        );
-
-        INSERT INTO audit_log (
-            table_name,
-            operation_type,
-            record_pk,
-            changed_by,
-            changed_at,
-            old_data,
-            new_data
-        )
-        VALUES (
-            TG_TABLE_NAME,
-            TG_OP,
-            v_record_pk,
-            current_user,
-            CURRENT_TIMESTAMP,
-            row_to_json(OLD)::text,
-            NULL
-        );
-
-        RETURN OLD;
+    IF TG_OP IN ('UPDATE', 'DELETE') THEN
+        previous_row := to_jsonb(OLD);
     END IF;
+    IF TG_OP IN ('INSERT', 'UPDATE') THEN
+        next_row := to_jsonb(NEW);
+    END IF;
+
+    INSERT INTO public.audit_log (
+        table_name, operation_type, record_pk, changed_by, old_data, new_data
+    )
+    VALUES (
+        TG_TABLE_NAME,
+        TG_OP,
+        COALESCE(next_row, previous_row) ->> TG_ARGV[0],
+        SESSION_USER,
+        previous_row,
+        next_row
+    );
 
     RETURN NULL;
 END;
-$$;
+$function$;
 
--- =========================================================
--- 2) VALIDACIÓN DE SOLAPAMIENTO EN STAFF_SCOPE
--- =========================================================
-CREATE OR REPLACE FUNCTION fn_validate_staff_scope_overlap()
-RETURNS trigger
-LANGUAGE plpgsql
-AS $$
-BEGIN
-    IF EXISTS (
-        SELECT 1
-        FROM staff_scope s
-        WHERE s.staff_id = NEW.staff_id
-          AND s.store_id = NEW.store_id
-          AND s.staff_scope_id <> COALESCE(NEW.staff_scope_id, -1)
-          AND daterange(s.valid_from, COALESCE(s.valid_to, DATE '9999-12-31'), '[]')
-              && daterange(NEW.valid_from, COALESCE(NEW.valid_to, DATE '9999-12-31'), '[]')
-    ) THEN
-        RAISE EXCEPTION 'Ya existe un staff_scope superpuesto para staff_id %, store_id %',
-            NEW.staff_id, NEW.store_id;
-    END IF;
+ALTER FUNCTION public.fn_audit_generic() OWNER TO pagila_audit_writer;
+REVOKE ALL ON FUNCTION public.fn_audit_generic() FROM PUBLIC;
 
-    RETURN NEW;
-END;
-$$;
-
--- =========================================================
--- 3) TRIGGERS DE AUDITORÍA
--- =========================================================
-DROP TRIGGER IF EXISTS trg_audit_store_expense ON store_expense;
 CREATE TRIGGER trg_audit_store_expense
-AFTER INSERT OR UPDATE OR DELETE ON store_expense
-FOR EACH ROW
-EXECUTE FUNCTION fn_audit_generic();
+AFTER INSERT OR UPDATE OR DELETE ON public.store_expense
+FOR EACH ROW EXECUTE FUNCTION public.fn_audit_generic('expense_id');
 
-DROP TRIGGER IF EXISTS trg_audit_film_acquisition_cost ON film_acquisition_cost;
 CREATE TRIGGER trg_audit_film_acquisition_cost
-AFTER INSERT OR UPDATE OR DELETE ON film_acquisition_cost
-FOR EACH ROW
-EXECUTE FUNCTION fn_audit_generic();
+AFTER INSERT OR UPDATE OR DELETE ON public.film_acquisition_cost
+FOR EACH ROW EXECUTE FUNCTION public.fn_audit_generic('acquisition_cost_id');
 
-DROP TRIGGER IF EXISTS trg_audit_staff_scope ON staff_scope;
 CREATE TRIGGER trg_audit_staff_scope
-AFTER INSERT OR UPDATE OR DELETE ON staff_scope
-FOR EACH ROW
-EXECUTE FUNCTION fn_audit_generic();
+AFTER INSERT OR UPDATE OR DELETE ON public.staff_scope
+FOR EACH ROW EXECUTE FUNCTION public.fn_audit_generic('staff_scope_id');
 
--- =========================================================
--- 4) TRIGGER DE VALIDACIÓN DE NEGOCIO
--- =========================================================
-DROP TRIGGER IF EXISTS trg_validate_staff_scope_overlap ON staff_scope;
-CREATE TRIGGER trg_validate_staff_scope_overlap
-BEFORE INSERT OR UPDATE ON staff_scope
-FOR EACH ROW
-EXECUTE FUNCTION fn_validate_staff_scope_overlap();
-
-COMMIT;
+CREATE TRIGGER trg_audit_staff_db_identity
+AFTER INSERT OR UPDATE OR DELETE ON public.staff_db_identity
+FOR EACH ROW EXECUTE FUNCTION public.fn_audit_generic('login_role');

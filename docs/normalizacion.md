@@ -1,28 +1,13 @@
-# Criterio de normalización
+# Claves y normalización
 
-La extensión del esquema buscó mantener el modelo transaccional en tercera forma normal (3FN), evitando redundancia y anomalías de inserción, actualización y borrado.
+Las extensiones mantienen los hechos en su propio grano. Cada gasto, adquisición y asignación tiene una clave de identidad. Las restricciones que representan reglas de negocio se aplican además de esa identidad.
 
-## Tablas incorporadas
+| Entidad | Dependencia y regla de negocio |
+| --- | --- |
+| `store_expense` | `expense_id` determina la tienda, fecha, categoría, importe y detalle. Una tienda puede registrar más de un gasto de la misma categoría y fecha. |
+| `film_acquisition_cost` | `acquisition_cost_id` determina la película, fecha, proveedor, moneda e importe. La combinación de película, fecha y proveedor identifica un costo, incluso cuando el proveedor es desconocido. |
+| `staff_scope` | `staff_scope_id` identifica la asignación de un empleado a una tienda. Los intervalos del mismo empleado y tienda se mantienen sin solapamientos. La fecha final es inclusiva y `NULL` representa vigencia abierta. |
+| `staff_db_identity` | `login_role` determina el empleado que representa. La asignación de un empleado a tiendas depende de `staff_scope`. |
+| `audit_log` | La clave incluye el instante y el identificador porque el instante es la clave de particionado. Los estados de fila se guardan como JSONB para mantener el registro histórico de varias entidades. |
 
-### store_expense
-
-Se separa de store porque una sucursal puede tener múltiples gastos en distintos períodos.
-Dependencia funcional principal:
-(expense_id) -> (store_id, expense_date, category, amount, description)
-
-### film_acquisition_cost
-
-Se separa de film porque el costo de adquisición es un dato de negocio específico, potencialmente versionable y no parte del catálogo descriptivo original.
-
-### staff_scope
-
-Permite modelar el alcance de visibilidad del personal sin repetir atributos de seguridad en múltiples tablas.
-
-### audit_log
-
-Se diseña como tabla independiente para desacoplar la auditoría del modelo operacional.
-
-## Decisiones de diseño
-
-No se almacenan métricas agregadas directamente en tablas operacionales para evitar inconsistencia.
-Los indicadores consolidados se exponen mediante vistas y materialized views.
+La clave foránea describe la relación entre entidades y las restricciones de importe y fechas limitan el dominio. Las vistas materializadas guardan agregados de lectura y dependen de refrescos explícitos. [Modelo](modelo.md) · [Operación](operacion.md)

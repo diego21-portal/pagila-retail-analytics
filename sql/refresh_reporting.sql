@@ -1,0 +1,7 @@
+REFRESH MATERIALIZED VIEW public.mv_monthly_store_operating_result;
+REFRESH MATERIALIZED VIEW public.mv_top_customers_by_revenue;
+REFRESH MATERIALIZED VIEW public.mv_most_rented_films;
+
+ANALYZE public.mv_monthly_store_operating_result;
+ANALYZE public.mv_top_customers_by_revenue;
+ANALYZE public.mv_most_rented_films;

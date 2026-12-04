@@ -1,3 +1,5 @@
 .env
+.env.*
+!.env.example
 before_output.txt
 after_output.txt

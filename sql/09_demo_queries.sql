@@ -1,3 +1,4 @@
+\set ON_ERROR_STOP on
 \timing on
 
 \echo '========================================================='
@@ -9,7 +10,7 @@ SELECT
     total_revenue,
     total_expense,
     operating_result
-FROM mv_monthly_store_operating_result
+FROM public.mv_monthly_store_operating_result
 ORDER BY month_ref DESC, store_id;
 
 \echo '========================================================='
@@ -26,9 +27,9 @@ WITH ranked AS (
             PARTITION BY month_ref
             ORDER BY operating_result DESC
         ) AS rank_in_month
-    FROM mv_monthly_store_operating_result
+    FROM public.mv_monthly_store_operating_result
 )
-SELECT *
+SELECT month_ref, store_id, total_revenue, total_expense, operating_result, rank_in_month
 FROM ranked
 ORDER BY month_ref DESC, rank_in_month, store_id;
 
@@ -51,16 +52,17 @@ WITH ranked_customers AS (
         ) AS pct_of_total_revenue,
         ROUND(
             100.0 * SUM(total_revenue) OVER (
-                ORDER BY total_revenue DESC
+                ORDER BY total_revenue DESC, customer_id
                 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
             ) / NULLIF(SUM(total_revenue) OVER (), 0),
             2
         ) AS cumulative_pct
-    FROM mv_top_customers_by_revenue
+    FROM public.mv_top_customers_by_revenue
 )
-SELECT *
+SELECT customer_id, first_name, last_name, total_revenue, total_payments,
+       revenue_rank, pct_of_total_revenue, cumulative_pct
 FROM ranked_customers
-ORDER BY revenue_rank
+ORDER BY revenue_rank, customer_id
 LIMIT 15;
 
 \echo '========================================================='
@@ -68,83 +70,99 @@ LIMIT 15;
 \echo '========================================================='
 WITH ranked_films AS (
     SELECT
+        c.category_id,
         c.name AS category_name,
         m.film_id,
         m.title,
         m.total_rentals,
-        DENSE_RANK() OVER (
-            PARTITION BY c.name
-            ORDER BY m.total_rentals DESC, m.title
+        ROW_NUMBER() OVER (
+            PARTITION BY c.category_id
+            ORDER BY m.total_rentals DESC, m.film_id
         ) AS rank_in_category
-    FROM mv_most_rented_films m
-    JOIN film_category fc
+    FROM public.mv_most_rented_films m
+    JOIN public.film_category fc
         ON m.film_id = fc.film_id
-    JOIN category c
+    JOIN public.category c
         ON fc.category_id = c.category_id
 )
-SELECT *
+SELECT category_name, film_id, title, total_rentals, rank_in_category
 FROM ranked_films
 WHERE rank_in_category <= 5
-ORDER BY category_name, rank_in_category, title;
+ORDER BY category_name, category_id, rank_in_category;
 
 \echo '========================================================='
-\echo '5) PELICULAS CON MEJOR RELACION INGRESO / COSTO'
-\echo '   (se luce mas si cargaste seed/extra_business_data.sql)'
+\echo '5) PELICULAS CON MEJOR RELACION ENTRE COBROS Y COSTOS DE ADQUISICION EN USD (2022)'
 \echo '========================================================='
-WITH film_revenue AS (
+WITH reporting_period AS (
     SELECT
-        f.film_id,
-        f.title,
-        COUNT(r.rental_id) AS total_rentals,
+        DATE '2022-01-01' AS start_date,
+        DATE '2023-01-01' AS end_date,
+        TIMESTAMPTZ '2022-01-01 00:00 America/Argentina/Mendoza' AS start_at,
+        TIMESTAMPTZ '2023-01-01 00:00 America/Argentina/Mendoza' AS end_at
+),
+rentals_by_film AS (
+    SELECT r.rental_id, r.rental_date, i.film_id
+    FROM public.rental r
+    JOIN public.inventory i USING (inventory_id)
+),
+film_rentals AS (
+    SELECT r.film_id, COUNT(*) AS total_rentals
+    FROM rentals_by_film r
+    CROSS JOIN reporting_period period
+    WHERE r.rental_date >= period.start_at
+      AND r.rental_date < period.end_at
+    GROUP BY r.film_id
+),
+film_revenue AS (
+    SELECT
+        r.film_id,
         SUM(p.amount) AS total_revenue
-    FROM film f
-    JOIN inventory i
-        ON f.film_id = i.film_id
-    JOIN rental r
-        ON i.inventory_id = r.inventory_id
-    JOIN payment p
-        ON r.rental_id = p.rental_id
-    GROUP BY
-        f.film_id,
-        f.title
+    FROM public.payment p
+    JOIN rentals_by_film r USING (rental_id)
+    CROSS JOIN reporting_period period
+    WHERE p.payment_date >= period.start_at
+      AND p.payment_date < period.end_at
+    GROUP BY r.film_id
 ),
 film_cost AS (
     SELECT
-        film_id,
-        SUM(cost_amount) AS total_acquisition_cost
-    FROM film_acquisition_cost
-    GROUP BY film_id
+        c.film_id,
+        SUM(c.cost_amount) AS acquisition_cost
+    FROM public.film_acquisition_cost c
+    CROSS JOIN reporting_period period
+    WHERE c.currency_code = 'USD'
+      AND c.acquisition_date >= period.start_date
+      AND c.acquisition_date < period.end_date
+    GROUP BY c.film_id
 )
 SELECT
-    fr.film_id,
-    fr.title,
-    fr.total_rentals,
-    fr.total_revenue,
-    COALESCE(fc.total_acquisition_cost, 0) AS acquisition_cost,
-    CASE
-        WHEN COALESCE(fc.total_acquisition_cost, 0) = 0 THEN NULL
-        ELSE ROUND(fr.total_revenue / fc.total_acquisition_cost, 2)
-    END AS revenue_to_cost_ratio
-FROM film_revenue fr
-LEFT JOIN film_cost fc
-    ON fr.film_id = fc.film_id
-ORDER BY revenue_to_cost_ratio DESC NULLS LAST, fr.total_revenue DESC
+    f.film_id,
+    f.title,
+    COALESCE(r.total_rentals, 0) AS total_rentals,
+    COALESCE(p.total_revenue, 0) AS total_revenue,
+    c.acquisition_cost,
+    ROUND(COALESCE(p.total_revenue, 0) / NULLIF(c.acquisition_cost, 0), 2) AS revenue_to_cost_ratio
+FROM public.film f
+LEFT JOIN film_rentals r USING (film_id)
+LEFT JOIN film_revenue p USING (film_id)
+LEFT JOIN film_cost c USING (film_id)
+WHERE r.film_id IS NOT NULL OR p.film_id IS NOT NULL OR c.film_id IS NOT NULL
+ORDER BY revenue_to_cost_ratio DESC NULLS LAST, total_revenue DESC, f.film_id
 LIMIT 20;
 
 \echo '========================================================='
 \echo '6) COMPOSICION DEL GASTO POR SUCURSAL Y MES'
-\echo '   (se luce mas si cargaste seed/extra_business_data.sql)'
 \echo '========================================================='
 WITH monthly_expense AS (
     SELECT
         store_id,
-        date_trunc('month', expense_date)::date AS month_ref,
+        date_trunc('month', expense_date::timestamp)::date AS month_ref,
         category,
         SUM(amount) AS category_total
-    FROM store_expense
+    FROM public.store_expense
     GROUP BY
         store_id,
-        date_trunc('month', expense_date)::date,
+        date_trunc('month', expense_date::timestamp)::date,
         category
 )
 SELECT
@@ -160,6 +178,8 @@ SELECT
 FROM monthly_expense
 ORDER BY month_ref DESC, store_id, pct_of_store_month DESC, category;
 
+SELECT has_table_privilege('public.audit_log', 'SELECT') AS can_read_audit \gset
+\if :can_read_audit
 \echo '========================================================='
 \echo '7) RESUMEN DE AUDITORIA POR TABLA Y OPERACION'
 \echo '========================================================='
@@ -169,7 +189,7 @@ SELECT
     COUNT(*) AS total_events,
     MIN(changed_at) AS first_event,
     MAX(changed_at) AS last_event
-FROM audit_log
+FROM public.audit_log
 GROUP BY
     table_name,
     operation_type
@@ -185,30 +205,20 @@ SELECT
     changed_by,
     changed_at,
     tableoid::regclass AS physical_partition
-FROM audit_log
-ORDER BY changed_at DESC
+FROM public.audit_log
+ORDER BY changed_at DESC, audit_id DESC
 LIMIT 20;
+\endif
 
 \echo '========================================================='
 \echo '9) CHEQUEO RAPIDO DE VISTAS MATERIALIZADAS'
 \echo '========================================================='
 SELECT 'mv_monthly_store_operating_result' AS object_name, COUNT(*) AS total_rows
-FROM mv_monthly_store_operating_result
+FROM public.mv_monthly_store_operating_result
 UNION ALL
 SELECT 'mv_top_customers_by_revenue', COUNT(*)
-FROM mv_top_customers_by_revenue
+FROM public.mv_top_customers_by_revenue
 UNION ALL
 SELECT 'mv_most_rented_films', COUNT(*)
-FROM mv_most_rented_films
+FROM public.mv_most_rented_films
 ORDER BY object_name;
-
-\echo '========================================================='
-\echo '10) OPCIONAL: PRUEBA MANUAL DE RLS'
-\echo '    descomentala solo si creaste demo_manager_1 / demo_manager_2'
-\echo '========================================================='
--- SET ROLE demo_manager_1;
--- SELECT expense_id, store_id, expense_date, category, amount
--- FROM store_expense
--- ORDER BY expense_id DESC
--- LIMIT 20;
--- RESET ROLE;

@@ -1,194 +1,81 @@
-BEGIN;
-
--- =========================================================
--- 1) ROLES FUNCIONALES (NOLOGIN)
--- =========================================================
-DO $$
-
+DO $roles$
+DECLARE
+    role_name text;
+    existing_role record;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_admin') THEN
-        CREATE ROLE app_admin NOLOGIN;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_manager') THEN
-        CREATE ROLE app_manager NOLOGIN;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_analyst') THEN
-        CREATE ROLE app_analyst NOLOGIN;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'scope_store_1') THEN
-        CREATE ROLE scope_store_1 NOLOGIN;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'scope_store_2') THEN
-        CREATE ROLE scope_store_2 NOLOGIN;
-    END IF;
-END $$;
+    FOREACH role_name IN ARRAY ARRAY[
+        'app_admin', 'app_manager', 'app_analyst',
+        'pagila_scope_reader', 'pagila_audit_writer', 'pagila_audit_maintainer'
+    ] LOOP
+        SELECT rolcanlogin, rolsuper, rolbypassrls
+        INTO existing_role
+        FROM pg_catalog.pg_roles
+        WHERE rolname = role_name;
 
--- =========================================================
--- 2) HARDENING DEL ESQUEMA PUBLIC
--- =========================================================
+        IF NOT FOUND THEN
+            EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOBYPASSRLS', role_name);
+        ELSIF existing_role.rolcanlogin OR existing_role.rolsuper OR existing_role.rolbypassrls THEN
+            RAISE EXCEPTION 'El rol % debe ser NOLOGIN, NOSUPERUSER y NOBYPASSRLS', role_name
+                USING ERRCODE = '28000';
+        END IF;
+    END LOOP;
+END;
+$roles$;
+
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.rewards_report(integer, numeric) FROM PUBLIC;
 
--- acceso a objetos del esquema
-GRANT USAGE ON SCHEMA public TO app_admin, app_manager, app_analyst;
+GRANT USAGE ON SCHEMA public TO app_admin, app_manager, app_analyst,
+    pagila_scope_reader, pagila_audit_writer, pagila_audit_maintainer;
 
--- solo admin puede crear objetos nuevos en public
-GRANT CREATE ON SCHEMA public TO app_admin;
-
--- =========================================================
--- 3) ACCESO A LA BASE
---    Cambiá el nombre si tu DB tiene otro nombre
--- =========================================================
-
-GRANT CONNECT ON DATABASE pagila_retail_analytics
-TO app_admin, app_manager, app_analyst;
-
--- =========================================================
--- 4) PRIVILEGIOS SOBRE TABLAS BASE DE PAGILA
--- =========================================================
-GRANT SELECT ON TABLE
-    store,
-    staff,
-    customer,
-    film,
-    category,
-    film_category,
-    inventory,
-    rental,
-    payment
-TO app_manager, app_analyst;
-
--- =========================================================
--- 5) PRIVILEGIOS SOBRE TABLAS NUEVAS
--- =========================================================
-
--- Admin: control total
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
-    store_expense,
-    film_acquisition_cost,
-    staff_scope,
-    audit_log
+    public.store_expense, public.film_acquisition_cost, public.staff_scope, public.staff_db_identity
 TO app_admin;
 
--- Manager: opera gastos, consulta costos y su propio alcance
-GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
-    store_expense
-TO app_manager;
+GRANT SELECT, DELETE ON TABLE public.store_expense TO app_manager;
+GRANT INSERT (store_id, expense_date, category, amount, description),
+      UPDATE (store_id, expense_date, category, amount, description)
+ON TABLE public.store_expense TO app_manager;
 
-GRANT SELECT ON TABLE
-    film_acquisition_cost,
-    staff_scope
-TO app_manager;
+GRANT SELECT ON TABLE public.store_expense, public.film_acquisition_cost TO app_analyst;
 
--- Analyst: solo lectura de negocio
-GRANT SELECT ON TABLE
-    store_expense,
-    film_acquisition_cost
-TO app_analyst;
+GRANT SELECT ON TABLE public.staff_scope, public.staff_db_identity TO pagila_scope_reader;
+GRANT SELECT (staff_id, active) ON TABLE public.staff TO pagila_scope_reader;
 
--- =========================================================
--- 6) PRIVILEGIOS SOBRE SECUENCIAS
---    IMPORTANTE: tus identity columns usan secuencias implícitas
--- =========================================================
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public
-TO app_admin, app_manager;
+-- Usa el rol de conexión, incluso cuando la sesión cambia de rol con SET ROLE.
+CREATE FUNCTION public.can_manage_store(p_store_id integer)
+RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+BEGIN ATOMIC
+    SELECT EXISTS (
+        SELECT 1
+        FROM public.staff_db_identity AS mapping
+        JOIN public.staff AS staff USING (staff_id)
+        JOIN public.staff_scope AS scope USING (staff_id)
+        WHERE mapping.login_role = to_regrole(quote_ident(SESSION_USER))
+          AND staff.active
+          AND scope.store_id = p_store_id
+          AND daterange(scope.valid_from, scope.valid_to, '[]')
+              @> ((CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date)
+    );
+END;
 
--- =========================================================
--- 7) ROW-LEVEL SECURITY EN store_expense
--- =========================================================
-ALTER TABLE store_expense ENABLE ROW LEVEL SECURITY;
+ALTER FUNCTION public.can_manage_store(integer) OWNER TO pagila_scope_reader;
+REVOKE ALL ON FUNCTION public.can_manage_store(integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.can_manage_store(integer) TO app_manager;
 
-DROP POLICY IF EXISTS store_expense_admin_all ON store_expense;
-DROP POLICY IF EXISTS store_expense_analyst_read_all ON store_expense;
-DROP POLICY IF EXISTS store_expense_manager_select ON store_expense;
-DROP POLICY IF EXISTS store_expense_manager_insert ON store_expense;
-DROP POLICY IF EXISTS store_expense_manager_update ON store_expense;
-DROP POLICY IF EXISTS store_expense_manager_delete ON store_expense;
+ALTER TABLE public.store_expense ENABLE ROW LEVEL SECURITY;
 
--- Admin ve y modifica todo
 CREATE POLICY store_expense_admin_all
-ON store_expense
-FOR ALL
-TO app_admin
-USING (true)
-WITH CHECK (true);
+ON public.store_expense TO app_admin
+USING (true) WITH CHECK (true);
 
--- Analyst ve todo, pero no escribe
-CREATE POLICY store_expense_analyst_read_all
-ON store_expense
-FOR SELECT
-TO app_analyst
+CREATE POLICY store_expense_analyst_read
+ON public.store_expense FOR SELECT TO app_analyst
 USING (true);
 
--- Manager solo opera su sucursal
-CREATE POLICY store_expense_manager_select
-ON store_expense
-FOR SELECT
-TO app_manager
-USING (
-    (pg_has_role(current_user, 'scope_store_1', 'MEMBER') AND store_id = 1)
-    OR
-    (pg_has_role(current_user, 'scope_store_2', 'MEMBER') AND store_id = 2)
-);
-
-CREATE POLICY store_expense_manager_insert
-ON store_expense
-FOR INSERT
-TO app_manager
-WITH CHECK (
-    (pg_has_role(current_user, 'scope_store_1', 'MEMBER') AND store_id = 1)
-    OR
-    (pg_has_role(current_user, 'scope_store_2', 'MEMBER') AND store_id = 2)
-);
-
-CREATE POLICY store_expense_manager_update
-ON store_expense
-FOR UPDATE
-TO app_manager
-USING (
-    (pg_has_role(current_user, 'scope_store_1', 'MEMBER') AND store_id = 1)
-    OR
-    (pg_has_role(current_user, 'scope_store_2', 'MEMBER') AND store_id = 2)
-)
-WITH CHECK (
-    (pg_has_role(current_user, 'scope_store_1', 'MEMBER') AND store_id = 1)
-    OR
-    (pg_has_role(current_user, 'scope_store_2', 'MEMBER') AND store_id = 2)
-);
-
-CREATE POLICY store_expense_manager_delete
-ON store_expense
-FOR DELETE
-TO app_manager
-USING (
-    (pg_has_role(current_user, 'scope_store_1', 'MEMBER') AND store_id = 1)
-    OR
-    (pg_has_role(current_user, 'scope_store_2', 'MEMBER') AND store_id = 2)
-);
-
--- =========================================================
--- 8) RLS EN staff_scope
---    Admin ve todo; manager solo su ámbito
--- =========================================================
-ALTER TABLE staff_scope ENABLE ROW LEVEL SECURITY;
-
-DROP POLICY IF EXISTS staff_scope_admin_all ON staff_scope;
-DROP POLICY IF EXISTS staff_scope_manager_select ON staff_scope;
-
-CREATE POLICY staff_scope_admin_all
-ON staff_scope
-FOR ALL
-TO app_admin
-USING (true)
-WITH CHECK (true);
-
-CREATE POLICY staff_scope_manager_select
-ON staff_scope
-FOR SELECT
-TO app_manager
-USING (
-    (pg_has_role(current_user, 'scope_store_1', 'MEMBER') AND store_id = 1)
-    OR
-    (pg_has_role(current_user, 'scope_store_2', 'MEMBER') AND store_id = 2)
-);
-
-COMMIT;
+CREATE POLICY store_expense_manager_scoped
+ON public.store_expense TO app_manager
+USING (public.can_manage_store(store_id))
+WITH CHECK (public.can_manage_store(store_id));

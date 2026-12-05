@@ -1,0 +1,15 @@
+*
+!sql/
+!sql/**
+!seed/
+!seed/**
+!benchmarks/
+!benchmarks/**
+!tests/
+!tests/**
+!scripts/
+!scripts/init-db.sh
+!docker/
+!docker/Dockerfile
+!docker/initdb/
+!docker/initdb/00_bootstrap.sh
